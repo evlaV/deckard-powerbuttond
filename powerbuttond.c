@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <systemd/sd-bus.h>
 
 #define MAX_DEVS 10
 
@@ -117,6 +118,7 @@ size_t find_devs(struct evdev_context* devs) {
 		}
 		udev_device_unref(dev);
 	}
+	fflush(stdout);
 
 out:
 	if (uenum) {
@@ -125,6 +127,38 @@ out:
 	udev_unref(udev);
 
 	return num_devs;
+}
+
+int preparing_for_sleep(void) {
+	sd_bus* bus = NULL;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	int r, prep_for_sleep = 0;
+
+	r = sd_bus_open_system(&bus);
+	if (r < 0) {
+		fprintf(stderr, "dbus open fail: %s\n", strerror(-r));
+		return -1;
+	}
+
+	r = sd_bus_get_property_trivial(
+		bus,
+		"org.freedesktop.login1",
+		"/org/freedesktop/login1",
+		"org.freedesktop.login1.Manager",
+		"PreparingForSleep",
+		&err,
+		'b', &prep_for_sleep);
+
+	if (r < 0) {
+		fprintf(stderr, "dbus query fail: %s: %s\n", err.name, err.message);
+		sd_bus_error_free(&err);
+		sd_bus_unref(bus);
+		return -1;
+	}
+
+	sd_bus_unref(bus);
+
+	return prep_for_sleep;
 }
 
 void steam_message(const char* type) {
@@ -136,12 +170,23 @@ void steam_message(const char* type) {
 	alarm(0);
 	got_alarm = false;
 
+	if (preparing_for_sleep() == 1) {
+		// We want to ignore this event because we either already are suspending, or currently resuming.
+		// The pending long-press alarm has already been cancelled above.
+		printf("skipping %s since we are already suspending or still actively resuming\n", type);
+		fflush(stdout);
+		return;
+	}
+
 #if defined(__aarch64__)
 	snprintf(steam, sizeof(steam), "%s/.steam/binarm64/steam", home);
 #else
 	snprintf(steam, sizeof(steam), "%s/.steam/bin32/steam", home);
 #endif
 	snprintf(message, sizeof(message), "steam://%s", type);
+
+	printf("submitting %s to steam\n", type);
+	fflush(stdout);
 
 	pid_t pid;
 	if (posix_spawn(&pid, steam, NULL, NULL, args, environ) < 0) {
