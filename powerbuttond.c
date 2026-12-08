@@ -136,7 +136,11 @@ void steam_message(const char* type) {
 	alarm(0);
 	got_alarm = false;
 
-	snprintf(steam, sizeof(steam), "%s/.steam/root/ubuntu12_32/steam", home);
+#if defined(__aarch64__)
+	snprintf(steam, sizeof(steam), "%s/.steam/binarm64/steam", home);
+#else
+	snprintf(steam, sizeof(steam), "%s/.steam/bin32/steam", home);
+#endif
 	snprintf(message, sizeof(message), "steam://%s", type);
 
 	pid_t pid;
