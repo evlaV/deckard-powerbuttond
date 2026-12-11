@@ -65,6 +65,7 @@ bool open_dev(const char* path, struct evdev_context* ctx) {
 	bool has_lid = libevdev_has_event_code(dev, EV_SW, SW_LID);
 	if (!has_meta && !has_power && !has_lid) {
 		libevdev_free(dev);
+        close(fd);
 		return false;
 	}
 	ctx->dev = dev;
