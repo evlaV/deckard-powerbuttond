@@ -139,16 +139,15 @@ void do_press(const char* type) {
 	char* home = getenv("HOME");
 	char* const args[] = {steam, "-ifrunning", press, NULL};
 
+	alarm(0);
+
 	if(preparing_for_sleep() == 1)
 	{
 		//we want to ignore this event because we either already are suspending, or currently resuming
-		//todo various cleanup stuff here -- alarms / button state??
 		printf("skipping power button push since we are already suspending or still actively resuming\n");
 		fflush(stdout);
 		return;
 	}
-
-	alarm(0);
 
 #if defined(__aarch64__)
 	snprintf(steam, sizeof(steam), "%s/.steam/steam/steamrtarm64/steam", home);
