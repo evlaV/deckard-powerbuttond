@@ -37,6 +37,7 @@ struct libevdev* open_dev(const char* path) {
 	}
 	if (!libevdev_has_event_code(dev, EV_KEY, KEY_POWER)) {
 		libevdev_free(dev);
+		close(fd);
 		return NULL;
 	}
 	return dev;
