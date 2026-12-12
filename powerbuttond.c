@@ -122,7 +122,7 @@ int preparing_for_sleep()
         'b', &prep_for_sleep);
 
     if (r < 0) {
-        fprintf(stderr, "dbus query fail: %s: %s\n", err.name, err.message);
+        fprintf(stderr, "dbus query fail: %s\n", err.message ? err.message : strerror(-r));
         sd_bus_error_free(&err);
         sd_bus_unref(bus);
         return -1;
