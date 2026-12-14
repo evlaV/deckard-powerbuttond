@@ -11,14 +11,17 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <systemd/sd-bus.h>
 
 #define MAX_DEVS 2
+#define BUS_IDX MAX_DEVS
 
 extern char** environ;
 
@@ -35,8 +38,9 @@ struct libevdev* open_dev(const char* path) {
 		close(fd);
 		return NULL;
 	}
-	if (!libevdev_has_event_code(dev, EV_KEY, KEY_POWER)) {
+	if (!libevdev_has_event_code(dev, EV_KEY, KEY_POWER) || libevdev_set_clock_id(dev, CLOCK_BOOTTIME) < 0) {
 		libevdev_free(dev);
+		close(fd);
 		return NULL;
 	}
 	return dev;
@@ -99,17 +103,45 @@ out:
 	return num_devs;
 }
 
-int preparing_for_sleep()
+static uint64_t last_resume_ns; // CLOCK_BOOTTIME of the last PrepareForSleep(false)
+
+uint64_t get_time_ns() {
+	struct timespec ts;
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+uint64_t event_time_ns(const struct input_event* ev) {
+	return ev->time.tv_sec * 1000000000ULL + ev->time.tv_usec * 1000;
+}
+
+// Drain the queue and execute on_prepare_for_sleep if needed
+int drain_bus(sd_bus* const bus) {
+	int r;
+	while ((r = sd_bus_process(bus, NULL)) > 0) {}
+	if (r < 0) {
+		fprintf(stderr, "dbus process fail: %s\n", strerror(-r));
+	}
+	return r;
+}
+
+int on_prepare_for_sleep(sd_bus_message* m, void*, sd_bus_error*) {
+	int is_suspending = 0; // 1 if logind is about to suspend, 0 if resumed
+	const int r = sd_bus_message_read(m, "b", &is_suspending);
+	if (r < 0) {
+		fprintf(stderr, "PrepareForSleep parse failed: %s\n", strerror(-r));
+		return 0;
+	}
+	if (!is_suspending) {
+		last_resume_ns = get_time_ns();
+	}
+	return 0;
+}
+
+int preparing_for_sleep(sd_bus* const bus)
 {
-    sd_bus *bus = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r, prep_for_sleep = 0;
-
-    r = sd_bus_open_system(&bus);
-    if (r < 0) {
-        fprintf(stderr, "dbus open fail: %s\n", strerror(-r));
-        return -1;
-    }
 
     r = sd_bus_get_property_trivial(
         bus,
@@ -121,33 +153,38 @@ int preparing_for_sleep()
         'b', &prep_for_sleep);
 
     if (r < 0) {
-        fprintf(stderr, "dbus query fail: %s: %s\n", err.name, err.message);
+        fprintf(stderr, "dbus query fail: %s\n", err.message ? err.message : strerror(-r));
         sd_bus_error_free(&err);
-        sd_bus_unref(bus);
         return -1;
     }
-
-    sd_bus_unref(bus);
 
     return prep_for_sleep;
 }
 
-void do_press(const char* type) {
+void do_press(sd_bus* const bus, const uint64_t press_start_ns, const char* type) {
 	char steam[PATH_MAX];
 	char press[32];
 	char* home = getenv("HOME");
 	char* const args[] = {steam, "-ifrunning", press, NULL};
 
-	if(preparing_for_sleep() == 1)
+	alarm(0);
+
+	const bool is_suspending = preparing_for_sleep(bus) == 1;
+	// Drain the queue to check for resume events.
+	// If this fails (e.g. connection lost), skip the press.
+	if (drain_bus(bus) < 0) {
+		return;
+	}
+	// The press went down before resume finished (wake press)
+	const bool was_resuming = last_resume_ns > press_start_ns;
+
+	if(is_suspending || was_resuming)
 	{
 		//we want to ignore this event because we either already are suspending, or currently resuming
-		//todo various cleanup stuff here -- alarms / button state??
 		printf("skipping power button push since we are already suspending or still actively resuming\n");
 		fflush(stdout);
 		return;
 	}
-
-	alarm(0);
 
 #if defined(__aarch64__)
 	snprintf(steam, sizeof(steam), "%s/.steam/steam/steamrtarm64/steam", home);
@@ -182,8 +219,10 @@ int main(int argc, char* argv[]) {
 	sigaction(SIGALRM, &sa, NULL);
 
 	struct libevdev* devs[MAX_DEVS] = {0};
-	struct pollfd pfds[MAX_DEVS] = {0};
+	struct pollfd pfds[MAX_DEVS + 1] = {0};
 	size_t num_devs = 0;
+	// System bus for sleep events
+	sd_bus* bus = NULL;
 
 	if (argc >= 2) {
 		int i;
@@ -204,18 +243,44 @@ int main(int argc, char* argv[]) {
 		pfds[i].fd = libevdev_get_fd(devs[i]);
 		pfds[i].events = POLLIN;
 	}
+	for (i = num_devs; i < MAX_DEVS; ++i) {
+		pfds[i].fd = -1;
+	}
+
+	{
+		int r = sd_bus_open_system(&bus);
+		if (r < 0) {
+			fprintf(stderr, "dbus open fail: %s\n", strerror(-r));
+			return 1;
+		}
+
+		r = sd_bus_match_signal(bus, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
+			"org.freedesktop.login1.Manager", "PrepareForSleep", on_prepare_for_sleep, NULL);
+		if (r < 0) {
+			fprintf(stderr, "Failed to install match rule: %s\n", strerror(-r));
+			return 1;
+		}
+
+		pfds[BUS_IDX].fd = sd_bus_get_fd(bus);
+	}
 
 	bool press_active = false;
+	uint64_t last_press_start_ns = 0;
 	while (true) {
 		for (i = 0; i < num_devs; ++i) {
 			pfds[i].fd = libevdev_get_fd(devs[i]);
 			pfds[i].revents = 0;
 		}
 
-		int res = poll(pfds, num_devs, -1);
+		if (drain_bus(bus) < 0) {
+			return 1; // restart daemon
+		}
+        pfds[BUS_IDX].events = sd_bus_get_events(bus);
+
+		int res = poll(pfds, MAX_DEVS + 1, -1);
 		if (res < 0 && errno == EINTR && press_active) {
 			press_active = false;
-			do_press("long");
+			do_press(bus, last_press_start_ns, "long");
 		} else if (res <= 0) {
 			continue;
 		}
@@ -236,21 +301,22 @@ int main(int argc, char* argv[]) {
 				if (ev.type == EV_KEY) {
 					if (ev.code == KEY_POWER) {
 						if (ev.value == 1) {
+							last_press_start_ns = event_time_ns(&ev);
 							press_active = true;
 							alarm(1);
 						} else if (ev.value == 0 && press_active) {
 							press_active = false;
-							do_press("short");
+							do_press(bus, last_press_start_ns, "short");
 						}
 					} else if (ev.code == KEY_LEFTMETA && ev.value == 1) {
 						press_active = false;
-						do_press("long");
+						do_press(bus, event_time_ns(&ev), "long");
 					}
 				}
 			} while (libevdev_has_event_pending(devs[i]) > 0);
 			if (res == -EINTR && press_active) {
 				press_active = false;
-				do_press("long");
+				do_press(bus, last_press_start_ns, "long");
 			}
 		}
 	}
